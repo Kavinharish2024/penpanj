@@ -303,3 +303,505 @@ firebase.initializeApp(FIREBASE_CONFIG);const FDB=firebase.firestore(),AUTH=fire
 const login=()=>AUTH.signInWithPopup(new firebase.auth.GoogleAuthProvider()).catch(e=>$("ge").textContent=(e.code||"")+" — "+e.message);
 AUTH.onAuthStateChanged(async u=>{document.body.classList.toggle("out",!u);if(!u){if(window.UN)UN();if(window.FUN)FUN();CL=null;ADM=false;LOADING=true;FANT={};return}UNAME=u.displayName||"Player";LOADING=true;await sync(u);LOADING=false;fantSub();V=(ADM||getMe())?"d":"me";R()});
 </script></body></html>
+<script>
+// ======================================================
+// PENPANJ REWARDS + PACKS + PLAYER COMPARISON + NEWS
+// Paste before </body>, after your existing app script.
+// ======================================================
+
+let REWARD = { points: 0, owned: [], processed: [] };
+let REWARD_BUSY = false;
+let CMP_A = "", CMP_B = "";
+
+// Keep your existing pages and add three new ones.
+const PEN_OLD_R = R;
+const PEN_OLD_NAVL = NAVL;
+
+NAVL = () => [
+  ...PEN_OLD_NAVL(),
+  ["compare", "Player Comparison"],
+  ["packs", "Packs & Rewards"],
+  ["news", "League News"]
+];
+
+// Save/load each user's reward wallet in Firestore.
+async function loadRewards() {
+  if (!CU) return;
+  try {
+    const doc = await FDB.collection("penpanjRewards").doc(CU).get();
+    REWARD = doc.exists
+      ? { points: 0, owned: [], processed: [], ...doc.data() }
+      : { points: 0, owned: [], processed: [] };
+  } catch (e) {
+    console.error("Could not load rewards:", e);
+  }
+}
+
+// Award points once per finalized match.
+// Match performance determines the points earned.
+async function updatePerformancePoints() {
+  if (!CU || REWARD_BUSY) return;
+  REWARD_BUSY = true;
+
+  try {
+    await loadRewards();
+
+    const player = pl(getMe());
+    if (!player) return;
+
+    const matches = fms();
+    const fresh = matches.filter(m =>
+      m.fin && !REWARD.processed.includes(String(m.id || m.date))
+    );
+
+    if (!fresh.length) return;
+
+    let earned = 0;
+    const processed = [...REWARD.processed];
+
+    fresh.forEach(m => {
+      const matchId = String(m.id || m.date);
+      const teamIndex = m.teams.findIndex(t => t.ids.includes(player.id));
+      if (teamIndex < 0) return;
+
+      const rating = Number(rt(m.teams[teamIndex], player.id)) || 0;
+      const goals = Number(gOf(m, teamIndex, player.id)) || 0;
+      const assists = Number(aOf(m, teamIndex, player.id)) || 0;
+      const scores = m.teams.map((_, i) => tsc(m, i));
+      const won = scores[teamIndex] > Math.max(
+        -1, ...scores.filter((_, i) => i !== teamIndex)
+      );
+
+      let points = 10; // Appearance
+      if (rating >= 9) points += 35;
+      else if (rating >= 8) points += 20;
+      else if (rating >= 7) points += 10;
+
+      points += goals * 10;
+      points += assists * 7;
+      if (won) points += 10;
+
+      earned += points;
+      processed.push(matchId);
+    });
+
+    if (earned > 0) {
+      await FDB.collection("penpanjRewards").doc(CU).set({
+        points: (REWARD.points || 0) + earned,
+        owned: REWARD.owned || [],
+        processed,
+        name: UNAME || "Player",
+        updated: Date.now()
+      }, { merge: true });
+
+      await loadRewards();
+      console.log("Earned " + earned + " pack points!");
+    }
+  } catch (e) {
+    console.error("Performance points error:", e);
+  } finally {
+    REWARD_BUSY = false;
+  }
+}
+
+// Owned pack players cost zero in Fantasy.
+const PEN_OLD_FADD = fadd;
+
+fadd = function(id) {
+  fload();
+
+  if ((REWARD.owned || []).includes(id)) {
+    if (FS.sel.some(x => x.id === id)) {
+      return alert("This player is already in your squad.");
+    }
+    if (FS.sel.length >= 5) {
+      return alert("Your squad is full. Remove someone first.");
+    }
+
+    FS.sel.push({ id, price: 0, t: 0 });
+    if (!FS.cap) FS.cap = id;
+    R();
+    return;
+  }
+
+  return PEN_OLD_FADD(id);
+};
+
+// Owned players are free when calculating Fantasy spending.
+const PEN_OLD_FCOST = fcost;
+fcost = () => FS.sel.reduce((sum, x) => {
+  return sum + ((REWARD.owned || []).includes(x.id) ? 0 : x.price);
+}, 0);
+
+// Award points when the Packs page is opened, too.
+function rewardHeader() {
+  const p = pl(getMe());
+  return `
+    <div class="pn" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">
+        <div>
+          <div class="m">YOUR PACK POINTS</div>
+          <div style="font:700 38px Oswald;color:#f5c451">${REWARD.points || 0} ✦</div>
+        </div>
+        <div>
+          <div class="m">PLAYERS OWNED</div>
+          <div style="font:700 30px Oswald;color:#22e58b">${(REWARD.owned || []).length}</div>
+        </div>
+      </div>
+      <p class="m">Play matches, perform well, earn points, and open packs. Players you pull can join your Fantasy squad for free.</p>
+      <button onclick="refreshRewards()">↻ Refresh points</button>
+    </div>`;
+}
+
+async function refreshRewards() {
+  await updatePerformancePoints();
+  await loadRewards();
+  R();
+}
+
+// Pack probabilities: high-rated pulls are deliberately rare.
+const PACKS = [
+  { name: "Bronze Pack", cost: 100, odds: [70, 25, 5], min: 50 },
+  { name: "Gold Pack", cost: 250, odds: [35, 50, 15], min: 65 },
+  { name: "Elite Pack", cost: 500, odds: [10, 55, 35], min: 75 }
+];
+
+function randomPackPlayer(pack) {
+  const pool = S.players.filter(p => !REWARD.owned.includes(p.id));
+  if (!pool.length) return null;
+
+  const roll = Math.random() * 100;
+  let tier = roll < pack.odds[2] ? 2 :
+             roll < pack.odds[2] + pack.odds[1] ? 1 : 0;
+
+  let candidates = pool.filter(p => {
+    const rating = Number(p.ov) || 0;
+    if (tier === 2) return rating >= 85;
+    if (tier === 1) return rating >= 75 && rating < 85;
+    return rating < 75;
+  });
+
+  // If a tier has no eligible players, use the nearest available pool.
+  if (!candidates.length) {
+    candidates = pool.filter(p => (Number(p.ov) || 0) >= pack.min);
+  }
+  if (!candidates.length) candidates = pool;
+
+  return candidates[Math.floor(Math.random() * candidates.length)];
+}
+
+async function openPack(index) {
+  const pack = PACKS[index];
+  if (!pack) return;
+
+  await updatePerformancePoints();
+  await loadRewards();
+
+  if ((REWARD.points || 0) < pack.cost) {
+    return alert("You need " + (pack.cost - REWARD.points) + " more points.");
+  }
+
+  const player = randomPackPlayer(pack);
+  if (!player) {
+    return alert("You've collected every player available in the pack pool!");
+  }
+
+  const nextPoints = REWARD.points - pack.cost;
+  const nextOwned = [...new Set([...(REWARD.owned || []), player.id])];
+
+  try {
+    await FDB.collection("penpanjRewards").doc(CU).set({
+      points: nextPoints,
+      owned: nextOwned,
+      processed: REWARD.processed || [],
+      name: UNAME || "Player",
+      updated: Date.now()
+    }, { merge: true });
+
+    await FDB.collection("penpanjNews").add({
+      type: "pack",
+      playerId: player.id,
+      playerName: player.name,
+      rating: player.ov,
+      user: UNAME || "Player",
+      date: Date.now()
+    });
+
+    await loadRewards();
+    showWalkout(player);
+  } catch (e) {
+    alert("Pack opening failed: " + (e.message || e.code));
+  }
+}
+
+// Walkout reveal animation.
+function showWalkout(player) {
+  $("mo").innerHTML = `
+    <div style="text-align:center;width:min(500px,96vw)">
+      <div id="walkoutText" style="
+        font:700 34px Oswald;color:#f5c451;
+        letter-spacing:5px;margin-bottom:12px">
+        WALKOUT...
+      </div>
+      <div style="
+        background:radial-gradient(circle,#254b40,#071018 70%);
+        border:2px solid #f5c451;border-radius:20px;
+        padding:22px;box-shadow:0 0 50px #f5c45166">
+        <div style="font:700 18px Oswald;color:#f5c451">
+          ${esc(player.pos || "PLAYER")}
+        </div>
+        <div style="font:700 64px Oswald;color:#fff">
+          ${esc(player.ov || "?")}
+        </div>
+        <div class="packc" style="display:flex;justify-content:center">
+          ${card(player, 20)}
+        </div>
+        <h2 style="font:700 28px Oswald">${esc(player.name)}</h2>
+        <p style="color:#22e58b;font-weight:800">ADDED TO YOUR COLLECTION</p>
+        <button class="big go" onclick="addPackPlayerToFantasy('${player.id}')">
+          ADD TO FANTASY FOR FREE
+        </button>
+        <button onclick="$('mo').style.display='none';R()">
+          Continue
+        </button>
+      </div>
+    </div>`;
+  $("mo").style.display = "flex";
+}
+
+function addPackPlayerToFantasy(id) {
+  $("mo").style.display = "none";
+  V = "fn";
+  fload();
+
+  if (FS.sel.some(x => x.id === id)) {
+    R();
+    return alert("This player is already in your Fantasy squad.");
+  }
+  if (FS.sel.length >= 5) {
+    R();
+    return alert("Your Fantasy squad is full. Remove someone first.");
+  }
+
+  FS.sel.push({ id, price: 0, t: 0 });
+  if (!FS.cap) FS.cap = id;
+  R();
+  alert("Added for free! Remember to save your Fantasy squad.");
+}
+
+// Packs page.
+function vPacks() {
+  const owned = (REWARD.owned || []).map(pl).filter(Boolean);
+
+  return `
+    <h1>🎁 Packs & Rewards</h1>
+    ${rewardHeader()}
+    <h2 class="sh">Choose your pack</h2>
+    <div class="dg">
+      ${PACKS.map((p, i) => `
+        <div class="wid" style="text-align:center">
+          <div style="font-size:58px">🎁</div>
+          <h2 style="font:700 24px Oswald">${p.name}</h2>
+          <div style="font:700 30px Oswald;color:#f5c451">${p.cost} ✦</div>
+          <p class="m">Higher-rated players are rarer. One player per pack.</p>
+          <button class="big go" onclick="openPack(${i})">OPEN PACK</button>
+        </div>
+      `).join("")}
+    </div>
+    <h2 class="sh">Your player collection</h2>
+    <p class="m">Players you own can be added to Fantasy without using your budget.</p>
+    <div class="grid">
+      ${owned.map(p => `
+        <div class="cw">
+          ${card(p, 10)}
+          <b>${esc(p.name)}</b>
+          <span class="m">${p.pos} · ${p.ov}</span>
+          <button onclick="addPackPlayerToFantasy('${p.id}')">Add to Fantasy for free</button>
+        </div>
+      `).join("") || '<p class="m">No players yet. Open a pack to get started!</p>'}
+    </div>`;
+}
+
+// Player comparison.
+function vCompare() {
+  const players = [...S.players].sort((a, b) => a.name.localeCompare(b.name));
+  if (!players.length) return "<h1>Player Comparison</h1><p>No players available.</p>";
+
+  if (!CMP_A) CMP_A = players[0].id;
+  if (!CMP_B) CMP_B = players.find(p => p.id !== CMP_A)?.id || players[0].id;
+
+  const a = pl(CMP_A), b = pl(CMP_B);
+  if (!a || !b) return "<h1>Player Comparison</h1><p>Select two players.</p>";
+
+  const sa = pst(a.id), sb = pst(b.id);
+  const metrics = [
+    ["Overall", Number(a.ov) || 0, Number(b.ov) || 0],
+    ["Average rating", sa.avg || 0, sb.avg || 0],
+    ["Goals", sa.G || 0, sb.G || 0],
+    ["Assists", sa.A || 0, sb.A || 0],
+    ["Appearances", sa.M || 0, sb.M || 0],
+    ["Salary", W(a) || 0, W(b) || 0]
+  ];
+
+  let scoreA = 0, scoreB = 0;
+  metrics.forEach((m, i) => {
+    // Salary is not counted toward the comparison result.
+    if (i === 5) return;
+    if (m[1] > m[2]) scoreA++;
+    if (m[2] > m[1]) scoreB++;
+  });
+
+  const winner = scoreA > scoreB ? a :
+                 scoreB > scoreA ? b : null;
+
+  return `
+    <h1>⚔️ Player Comparison</h1>
+    <div class="pn">
+      <div class="dg">
+        <div>
+          <label class="m">PLAYER 1</label>
+          <select style="width:100%" onchange="CMP_A=this.value;R()">
+            ${players.map(p => `<option value="${p.id}" ${p.id === a.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
+          </select>
+          <div class="cw" style="margin-top:12px">${card(a, 12)}<b>${esc(a.name)}</b></div>
+        </div>
+        <div>
+          <label class="m">PLAYER 2</label>
+          <select style="width:100%" onchange="CMP_B=this.value;R()">
+            ${players.map(p => `<option value="${p.id}" ${p.id === b.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
+          </select>
+          <div class="cw" style="margin-top:12px">${card(b, 12)}<b>${esc(b.name)}</b></div>
+        </div>
+      </div>
+    </div>
+    <h2 class="sh">Head-to-head stats</h2>
+    ${metrics.map(m => `
+      <div class="pn" style="margin-bottom:8px">
+        <div style="display:flex;justify-content:space-between;gap:8px">
+          <b>${m[1].toFixed ? m[1].toFixed(1) : m[1]}</b>
+          <b>${m[0]}</b>
+          <b>${m[2].toFixed ? m[2].toFixed(1) : m[2]}</b>
+        </div>
+        <div class="bud" style="display:flex">
+          <i style="width:${(m[1] + m[2]) ? m[1] / (m[1] + m[2]) * 100 : 50}%;background:#22e58b"></i>
+          <i style="width:${(m[1] + m[2]) ? m[2] / (m[1] + m[2]) * 100 : 50}%;background:#f5c451"></i>
+        </div>
+      </div>
+    `).join("")}
+    <div class="pn" style="text-align:center;margin-top:16px;border:2px solid #f5c451">
+      <h2 style="font:700 30px Oswald;color:#f5c451">🏆 WHO WINS?</h2>
+      <div style="font:700 28px Oswald">
+        ${winner ? esc(winner.name) + " WINS!" : "IT'S A TIE!"}
+      </div>
+      <p class="m">Based on overall rating, average match rating, goals, assists and appearances. Salary is shown for context but does not affect the winner.</p>
+      <b>${scoreA} — ${scoreB}</b>
+    </div>`;
+}
+
+// News page: match results plus pack pulls.
+async function vNews() {
+  const matches = fms().slice().reverse().slice(0, 12);
+  let packNews = [];
+
+  try {
+    const snap = await FDB.collection("penpanjNews")
+      .orderBy("date", "desc").limit(20).get();
+    snap.forEach(d => packNews.push(d.data()));
+  } catch (e) {
+    console.warn("Could not load pack news:", e);
+  }
+
+  const stories = [
+    ...matches.map(m => ({
+      type: "match",
+      date: m.fin || m.date,
+      title: "FULL TIME: " + sline(m),
+      detail: (m.teams || []).map(t => t.name).join(" vs ")
+    })),
+    ...packNews.map(n => ({
+      type: "pack",
+      date: n.date,
+      title: "🎉 " + n.user + " packed " + n.playerName + "!",
+      detail: "Rating " + n.rating + " · A new player has joined their collection."
+    }))
+  ].sort((a, b) => (b.date || 0) - (a.date || 0));
+
+  return `
+    <h1>📰 League News</h1>
+    <p class="m">The latest results and pack openings from the Penpanj league.</p>
+    <div class="pn" style="margin-bottom:12px">
+      <h3 style="color:#22e58b">THE LATEST</h3>
+      ${stories.map(s => `
+        <div class="row" style="cursor:default;margin-bottom:8px;align-items:flex-start">
+          <span style="font-size:24px">${s.type === "match" ? "⚽" : "🎁"}</span>
+          <div style="flex:1">
+            <b>${esc(s.title)}</b>
+            <div class="m">${esc(s.detail || "")}</div>
+            <div class="m">${s.date ? new Date(s.date).toLocaleString() : ""}</div>
+          </div>
+        </div>
+      `).join("") || '<p class="m">No news yet. Play matches or open packs to make some noise!</p>'}
+    </div>`;
+}
+
+// Route the new pages through the existing renderer.
+R = function() {
+  if (V === "compare") {
+    $("nv").innerHTML = NAVL().map(n =>
+      `<button class="${V === n[0] ? "on" : ""}" onclick="go('${n[0]}')">${n[1]}</button>`
+    ).join("");
+    $("app").innerHTML = vCompare();
+    return;
+  }
+
+  if (V === "packs") {
+    $("nv").innerHTML = NAVL().map(n =>
+      `<button class="${V === n[0] ? "on" : ""}" onclick="go('${n[0]}')">${n[1]}</button>`
+    ).join("");
+    $("app").innerHTML = vPacks();
+    return;
+  }
+
+  if (V === "news") {
+    $("nv").innerHTML = NAVL().map(n =>
+      `<button class="${V === n[0] ? "on" : ""}" onclick="go('${n[0]}')"`
+      + `>${n[1]}</button>`
+    ).join("");
+    $("app").innerHTML = "<h1>📰 League News</h1><p class='m'>Loading league news...</p>";
+    vNews().then(html => {
+      if (V === "news") $("app").innerHTML = html;
+    });
+    return;
+  }
+
+  PEN_OLD_R();
+};
+
+// Refresh reward data after sign-in and when visiting Packs.
+const PEN_OLD_GO = go;
+go = function(v) {
+  PEN_OLD_GO(v);
+  if (v === "packs" || v === "fn") {
+    loadRewards().then(() => {
+      if (V === v) R();
+    });
+    updatePerformancePoints().then(() => {
+      if (V === v) R();
+    });
+  }
+};
+
+// Initialize reward wallet for the signed-in user.
+const PEN_OLD_AUTH_STATE = AUTH.onAuthStateChanged;
+AUTH.onAuthStateChanged(async user => {
+  if (user) {
+    await loadRewards();
+    await updatePerformancePoints();
+    await loadRewards();
+    if (V === "packs" || V === "fn") R();
+  } else {
+    REWARD = { points: 0, owned: [], processed: [] };
+  }
+});
+
+</script>
